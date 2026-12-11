@@ -1,0 +1,14 @@
+# Packs the prebuilt tree from scripts/package.sh; nothing is compiled here.
+pkgname=cirrus
+pkgver=${CIRRUS_VERSION:-0.0.0}
+pkgrel=1
+pkgdesc='Two-way Google Drive sync for GNOME, powered by rclone'
+arch=('x86_64')
+url='https://github.com/tuzkituan/cirrus'
+license=('MIT')
+depends=('gtk4' 'libadwaita' 'rclone' 'glibc' 'gcc-libs')
+options=('!strip' '!debug')
+
+package() {
+  cp -a "$CIRRUS_STAGE"/. "$pkgdir"/
+}

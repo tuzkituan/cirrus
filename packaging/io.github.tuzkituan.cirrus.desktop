@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Cirrus
+Comment=Two-way Google Drive sync
+Exec=cirrus
+Icon=io.github.tuzkituan.cirrus
+Terminal=false
+Categories=Network;FileTransfer;GTK;
+Keywords=google;drive;sync;cloud;backup;
+StartupNotify=true

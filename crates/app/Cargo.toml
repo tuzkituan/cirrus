@@ -1,0 +1,12 @@
+[package]
+name = "cirrus"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+adw = { version = "0.9.2", package = "libadwaita", features = ["v1_6"] }
+async-channel = "2.5.0"
+cirrus-core = { version = "0.1.0", path = "../core" }
+gtk = { version = "0.11.5", package = "gtk4", features = ["v4_12"] }
+ksni = { version = "0.3.8", features = ["blocking"] }
