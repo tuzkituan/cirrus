@@ -1,3 +1,5 @@
+mod engine;
+mod page;
 mod tray;
 mod ui;
 

@@ -5,21 +5,31 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use ksni::blocking::{Handle, TrayMethods};
-use ksni::menu::{MenuItem, StandardItem};
+use ksni::menu::{MenuItem, StandardItem, SubMenu};
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub enum Cmd {
     Show,
     SyncNow,
     TogglePause,
-    OpenFolder,
+    /// The folder of the account with this id.
+    OpenFolder(String),
     Quit,
 }
 
-pub struct Tray {
+/// What the icon shows: the state of every account, summed up.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct State {
     pub status: String,
     pub icon: &'static str,
+    /// Every account is paused.
     pub paused: bool,
+    /// The accounts whose folder can be opened: (id, name).
+    pub folders: Vec<(String, String)>,
+}
+
+pub struct Tray {
+    state: State,
     tx: async_channel::Sender<Cmd>,
 }
 
@@ -38,18 +48,14 @@ pub struct Icon {
 impl Icon {
     /// Shows a new state after a short pause, and only the last of several quick changes: the
     /// AppIndicator extension can miss an icon change that follows another within milliseconds.
-    pub fn set(&self, status: String, icon: &'static str, paused: bool) {
+    pub fn set(&self, state: State) {
         let generation = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
         let latest = self.generation.clone();
         let handle = self.handle.clone();
         std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(400));
             if latest.load(Ordering::SeqCst) == generation {
-                handle.update(move |t| {
-                    t.status = status;
-                    t.icon = icon;
-                    t.paused = paused;
-                });
+                handle.update(move |t| t.state = state);
             }
         });
     }
@@ -58,9 +64,10 @@ impl Icon {
 /// Starts the icon; None when the desktop has no tray to show it in.
 pub fn spawn(tx: async_channel::Sender<Cmd>) -> Option<Icon> {
     let tray = Tray {
-        status: String::new(),
-        icon: "weather-overcast-symbolic",
-        paused: false,
+        state: State {
+            icon: "weather-overcast-symbolic",
+            ..State::default()
+        },
         tx,
     };
     let handle = tray.spawn().map_err(|e| eprintln!("cirrus: no tray icon: {e}")).ok()?;
@@ -73,7 +80,7 @@ pub fn spawn(tx: async_channel::Sender<Cmd>) -> Option<Icon> {
 fn item(label: &str, cmd: Cmd) -> MenuItem<Tray> {
     StandardItem {
         label: label.into(),
-        activate: Box::new(move |t: &mut Tray| t.send(cmd)),
+        activate: Box::new(move |t: &mut Tray| t.send(cmd.clone())),
         ..Default::default()
     }
     .into()
@@ -89,25 +96,41 @@ impl ksni::Tray for Tray {
     }
 
     fn icon_name(&self) -> String {
-        self.icon.into()
+        self.state.icon.into()
     }
 
     fn tool_tip(&self) -> ksni::ToolTip {
         ksni::ToolTip {
             title: "Cirrus".into(),
-            description: self.status.clone(),
+            description: self.state.status.clone(),
             ..Default::default()
         }
     }
 
-    fn activate(&mut self, _x: i32, _y: i32) {
-        self.send(Cmd::Show);
-    }
+    // Without an Activate method the AppIndicator extension opens the menu at once instead of
+    // waiting out the double-click interval; "Show Cirrus" opens the window.
+    const MENU_ON_ACTIVATE: bool = true;
 
     fn menu(&self) -> Vec<MenuItem<Self>> {
-        vec![
+        let s = &self.state;
+        let open = match s.folders.as_slice() {
+            [] => None,
+            [(id, _)] => Some(item("Open Folder", Cmd::OpenFolder(id.clone()))),
+            many => Some(
+                SubMenu {
+                    label: "Open Folder".into(),
+                    submenu: many
+                        .iter()
+                        .map(|(id, name)| item(name, Cmd::OpenFolder(id.clone())))
+                        .collect(),
+                    ..Default::default()
+                }
+                .into(),
+            ),
+        };
+        let mut menu = vec![
             StandardItem {
-                label: self.status.clone(),
+                label: s.status.clone(),
                 enabled: false,
                 ..Default::default()
             }
@@ -115,13 +138,21 @@ impl ksni::Tray for Tray {
             MenuItem::Separator,
             item("Sync Now", Cmd::SyncNow),
             item(
-                if self.paused { "Resume Syncing" } else { "Pause Syncing" },
+                match (s.paused, s.folders.len() > 1) {
+                    (true, true) => "Resume All",
+                    (false, true) => "Pause All",
+                    (true, false) => "Resume Syncing",
+                    (false, false) => "Pause Syncing",
+                },
                 Cmd::TogglePause,
             ),
-            item("Open Folder", Cmd::OpenFolder),
+        ];
+        menu.extend(open);
+        menu.extend([
             MenuItem::Separator,
             item("Show Cirrus", Cmd::Show),
             item("Quit", Cmd::Quit),
-        ]
+        ]);
+        menu
     }
 }

@@ -1,4 +1,4 @@
-//! The Google account, held as the rclone remote `gdrive` in Cirrus's own rclone config.
+//! Cloud accounts, each held as an rclone remote in Cirrus's own rclone config.
 
 use std::io::Read;
 use std::process::{Command, Stdio};
@@ -6,9 +6,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, bail};
 
-use crate::config::{bisync_dir, rclone_conf};
-
-pub const REMOTE: &str = "gdrive";
+use crate::config::{Account, Provider, rclone_conf};
 
 pub fn rclone() -> Command {
     let mut cmd = Command::new("rclone");
@@ -25,9 +23,23 @@ pub fn rclone_installed() -> bool {
         .is_ok_and(|s| s.success())
 }
 
+/// The remotes in Cirrus's rclone config.
+pub fn remotes() -> Vec<String> {
+    rclone()
+        .arg("listremotes")
+        .output()
+        .map(|o| {
+            String::from_utf8_lossy(&o.stdout)
+                .lines()
+                .map(|l| l.trim_end_matches(':').to_string())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 /// The remote exists and holds a sign-in token.
-pub fn is_connected() -> bool {
-    rclone().args(["config", "show", REMOTE]).output().is_ok_and(|o| {
+pub fn is_connected(id: &str) -> bool {
+    rclone().args(["config", "show", id]).output().is_ok_and(|o| {
         o.status.success()
             && String::from_utf8_lossy(&o.stdout)
                 .lines()
@@ -38,12 +50,17 @@ pub fn is_connected() -> bool {
 /// Gives up on a sign-in left unfinished in the browser, so rclone does not hold its login port.
 const SIGN_IN_TIMEOUT: Duration = Duration::from_secs(300);
 
-/// Creates the remote. rclone opens the browser for Google sign-in and blocks until it is done.
-/// `client` is the user's own Google OAuth client (id, secret). Without one rclone uses its
-/// shared client, which Google rate-limits for sign-ins and traffic.
-pub fn connect(client: Option<(String, String)>) -> anyhow::Result<()> {
+/// Creates the remote `id`. rclone opens the browser to sign in and blocks until it is done.
+/// `client` is the user's own OAuth client (id, secret). Without one rclone uses its shared
+/// client, which Google rate-limits for sign-ins and traffic.
+///
+/// For OneDrive rclone then takes the account's own drive (personal or work), the default.
+pub fn connect(id: &str, provider: Provider, client: Option<(String, String)>) -> anyhow::Result<()> {
     let mut cmd = rclone();
-    cmd.args(["config", "create", REMOTE, "drive", "scope=drive"]);
+    cmd.args(["config", "create", id, provider.backend()]);
+    if provider == Provider::Drive {
+        cmd.arg("scope=drive");
+    }
     if let Some((id, secret)) = client {
         cmd.arg(format!("client_id={id}"))
             .arg(format!("client_secret={secret}"));
@@ -75,11 +92,11 @@ pub fn connect(client: Option<(String, String)>) -> anyhow::Result<()> {
         std::thread::sleep(Duration::from_millis(200));
     };
     let err = reader.join().unwrap_or_default();
-    if status.is_some_and(|s| s.success()) && is_connected() {
+    if status.is_some_and(|s| s.success()) && is_connected(id) {
         return Ok(());
     }
     // A refused sign-in still leaves the remote behind, without a token.
-    let _ = rclone().args(["config", "delete", REMOTE]).output();
+    let _ = rclone().args(["config", "delete", id]).output();
     if status.is_none() {
         bail!("it was not finished in the browser within 5 minutes");
     }
@@ -96,7 +113,7 @@ fn error_line(out: &str) -> Option<String> {
     Some(line.trim().to_string())
 }
 
-/// Downloads one Drive file (`rel` under `remote`) to `dest`, to look at it without syncing.
+/// Downloads one cloud file (`rel` under `remote`) to `dest`, to look at it without syncing.
 pub fn download_file(remote: &str, rel: &str, dest: &std::path::Path) -> anyhow::Result<()> {
     let src = if remote.ends_with(':') || remote.ends_with('/') {
         format!("{remote}{rel}")
@@ -117,16 +134,15 @@ pub fn download_file(remote: &str, rel: &str, dest: &std::path::Path) -> anyhow:
         );
     }
     if !dest.exists() {
-        bail!("it is not in Drive");
+        bail!("it is not there");
     }
     Ok(())
 }
 
-/// Removes the remote and the sync state; the local folder and the Drive are left alone.
-pub fn disconnect() -> anyhow::Result<()> {
-    let _ = rclone().args(["config", "delete", REMOTE]).output();
-    let _ = std::fs::remove_dir_all(bisync_dir());
-    Ok(())
+/// Removes the remote and its sync state; the local folder and the cloud files are left alone.
+pub fn disconnect(account: &Account) {
+    let _ = rclone().args(["config", "delete", &account.id]).output();
+    let _ = std::fs::remove_dir_all(account.bisync_dir());
 }
 
 pub struct Quota {
@@ -134,8 +150,8 @@ pub struct Quota {
     pub total: Option<u64>,
 }
 
-pub fn quota() -> anyhow::Result<Quota> {
-    let out = rclone().args(["about", "gdrive:", "--json"]).output()?;
+pub fn quota(id: &str) -> anyhow::Result<Quota> {
+    let out = rclone().args(["about", &format!("{id}:"), "--json"]).output()?;
     if !out.status.success() {
         bail!("{}", last_line(&out.stderr).unwrap_or_default());
     }

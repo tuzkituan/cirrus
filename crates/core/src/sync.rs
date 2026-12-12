@@ -11,10 +11,14 @@ use serde::Deserialize;
 use crate::account::rclone;
 use crate::config::bisync_dir;
 
-/// Files the Windows Drive app and Office leave in the folder, and Google Docs, which are not
-/// real files: never synced in either direction.
+/// The file the Windows OneDrive app marks its folder with.
+pub(crate) const ONEDRIVE_MARKER: &str = ".849C9593-D756-4E56-8D6E-42412F2A707B";
+
+/// Files the Windows Drive and OneDrive apps and Office leave in the folder, and Google Docs,
+/// which are not real files: never synced in either direction.
 pub const EXCLUDES: &[&str] = &[
     "desktop.ini",
+    ONEDRIVE_MARKER,
     "*.gdoc",
     "*.gsheet",
     "*.gslides",
@@ -38,6 +42,7 @@ pub fn excluded(rel: &str) -> bool {
     let ext = name.rsplit_once('.').map(|(_, e)| e).unwrap_or("");
     name == "desktop.ini"
         || name == "Thumbs.db"
+        || name == ONEDRIVE_MARKER
         || [
             "gdoc", "gsheet", "gslides", "gdraw", "gform", "gmap", "gsite", "gjam", "gscript",
         ]
@@ -52,6 +57,8 @@ pub fn excluded(rel: &str) -> bool {
 pub struct Options {
     pub folder: PathBuf,
     pub remote: String,
+    /// This account's bisync state (`Account::bisync_dir`).
+    pub workdir: PathBuf,
     /// Rebuild bisync's listings from scratch: the first run, or after a critical error.
     pub resync: bool,
     pub dry_run: bool,
@@ -61,8 +68,8 @@ pub struct Options {
     pub only: Option<Only>,
 }
 
-/// Files known to have changed (from the folder watcher and Drive's change feed), relative to the
-/// folder and the Drive root.
+/// Files known to have changed (from the folder watcher and the cloud's change feed), relative to
+/// the folder and the cloud root.
 #[derive(Debug, Clone, Default)]
 pub struct Only {
     pub up: Vec<String>,
@@ -70,8 +77,8 @@ pub struct Only {
 }
 
 /// The file lists a quick sync hands rclone (`--files-from-raw`).
-fn only_list(up: bool) -> PathBuf {
-    bisync_dir().with_file_name(if up { "quick-up.lst" } else { "quick-down.lst" })
+fn only_list(workdir: &Path, up: bool) -> PathBuf {
+    workdir.join(if up { "quick-up.lst" } else { "quick-down.lst" })
 }
 
 /// Flags every rclone run takes.
@@ -129,7 +136,7 @@ pub fn steps(o: &Options) -> Vec<Vec<OsString>> {
                 src.clone(),
                 dst.clone(),
                 "--files-from-raw".into(),
-                only_list(up).into(),
+                only_list(&o.workdir, up).into(),
                 "--update".into(),
                 // Look up only the listed files, not the whole destination.
                 "--no-traverse".into(),
@@ -158,7 +165,13 @@ pub fn steps(o: &Options) -> Vec<Vec<OsString>> {
             return steps;
         }
     }
-    let mut a: Vec<OsString> = vec!["bisync".into(), local, remote, "--workdir".into(), bisync_dir().into()];
+    let mut a: Vec<OsString> = vec![
+        "bisync".into(),
+        local,
+        remote,
+        "--workdir".into(),
+        o.workdir.clone().into(),
+    ];
     for s in [
         // Don't read every local file to hash it on each run (hundreds of GB on a big Drive).
         "--no-slow-hash",
@@ -275,6 +288,17 @@ pub struct Transfer {
     pub speed: f64,
 }
 
+impl Transfer {
+    /// The file's name, without the `.<hash>.partial` rclone adds while it downloads.
+    pub fn file_name(&self) -> &str {
+        self.name
+            .strip_suffix(".partial")
+            .and_then(|n| n.rsplit_once('.'))
+            .filter(|(_, hash)| hash.len() == 8 && hash.bytes().all(|b| b.is_ascii_hexdigit()))
+            .map_or(&self.name, |(n, _)| n)
+    }
+}
+
 pub fn parse_line(line: &str) -> Option<Event> {
     let l: Line = serde_json::from_str(line).ok()?;
     if let Some(s) = l.stats {
@@ -330,20 +354,19 @@ fn outcome(errors: &[String]) -> Outcome {
     }
 }
 
-/// Runs bisync to the end. `on_spawn` gets rclone's pid, so the caller can interrupt it.
 /// Runs the sync to the end. `on_spawn` gets each rclone's pid, so the caller can interrupt it.
 pub fn run(o: &Options, mut on_spawn: impl FnMut(u32), mut on_event: impl FnMut(Event)) -> Outcome {
     if !Path::new(&o.folder).is_dir() {
         return Outcome::Failed(format!("{} is not there", o.folder.display()));
     }
-    if let Err(e) = std::fs::create_dir_all(bisync_dir()) {
+    if let Err(e) = std::fs::create_dir_all(&o.workdir) {
         return Outcome::Failed(e.to_string());
     }
     let mut log = open_log();
     if let Some(only) = &o.only {
         for (up, files) in [(true, &only.up), (false, &only.down)] {
             let files: Vec<&str> = files.iter().map(String::as_str).filter(|f| !excluded(f)).collect();
-            if let Err(e) = std::fs::write(only_list(up), files.join("\n")) {
+            if let Err(e) = std::fs::write(only_list(&o.workdir, up), files.join("\n")) {
                 return Outcome::Failed(e.to_string());
             }
         }
@@ -491,6 +514,7 @@ mod tests {
         Options {
             folder: "/data/Drive".into(),
             remote: "gdrive:".into(),
+            workdir: "/state/bisync/gdrive".into(),
             resync,
             dry_run,
             force: false,
@@ -528,6 +552,7 @@ mod tests {
         for p in [
             "a/desktop.ini",
             "Doc.gdoc",
+            ".849C9593-D756-4E56-8D6E-42412F2A707B",
             "x/.tmp.drivedownload/1",
             "~$report.docx",
             "d/.~lock.a.odt#",
@@ -550,6 +575,8 @@ mod tests {
         assert_eq!(s[0][..3], ["bisync", "/data/Drive", "gdrive:"].map(OsString::from));
         assert!(has(&s[0], "--no-slow-hash") && !has(&s[0], "--resync") && !has(&s[0], "--size-only"));
         assert!(has(&s[0], "--check-sync=false"));
+        let w = s[0].iter().position(|x| x == "--workdir").unwrap();
+        assert_eq!(s[0][w + 1], "/state/bisync/gdrive");
         let i = s[0].iter().position(|x| x == "*.gdoc").unwrap();
         assert_eq!(s[0][i - 1], "--exclude");
     }
@@ -646,5 +673,16 @@ mod tests {
             outcome(&retry),
             Outcome::Failed("a.txt: failed to copy: timeout".into())
         );
+    }
+
+    #[test]
+    fn hides_the_partial_suffix() {
+        let t = |name: &str| Transfer {
+            name: name.into(),
+            ..Default::default()
+        };
+        assert_eq!(t("a/big.bin.42a0d81b.partial").file_name(), "a/big.bin");
+        assert_eq!(t("a/big.bin").file_name(), "a/big.bin");
+        assert_eq!(t("notes.partial").file_name(), "notes.partial");
     }
 }

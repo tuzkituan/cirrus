@@ -1,4 +1,4 @@
-//! Cirrus without the UI: settings, the Google account (an rclone remote) and two-way sync.
+//! Cirrus without the UI: settings, the cloud accounts (rclone remotes) and two-way sync.
 
 pub mod account;
 pub mod config;

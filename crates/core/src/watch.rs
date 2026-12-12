@@ -33,6 +33,7 @@ pub fn watch(folder: &Path, on_change: impl Fn(Vec<PathBuf>) + Send + 'static) -
 fn ignored(p: &Path) -> bool {
     let name = p.file_name().map(|n| n.to_string_lossy()).unwrap_or_default();
     name == "desktop.ini"
+        || name == crate::sync::ONEDRIVE_MARKER
         || name.starts_with("~$")
         || name.starts_with(".~lock.")
         || name.ends_with(".partial")
@@ -42,10 +43,10 @@ fn ignored(p: &Path) -> bool {
 
 pub type Watcher = notify::RecommendedWatcher;
 
-/// Asks Drive for its list of changes this often. Cheap: no listing of files.
+/// Asks the cloud for its list of changes this often. Cheap: no listing of files.
 const DRIVE_POLL: &str = "1m";
 
-/// Watches Drive through its change feed (`rclone test changenotify`). Dropping it stops rclone.
+/// Watches the cloud (Drive, OneDrive) through its change feed (`rclone test changenotify`). Dropping it stops rclone.
 pub struct DriveWatcher {
     child: Child,
     alive: Arc<AtomicBool>,
@@ -65,8 +66,8 @@ impl Drop for DriveWatcher {
     }
 }
 
-/// Calls `on_change` with the path (relative to the Drive root) of every file or folder that
-/// changes on Drive, and whether it is a file, a poll interval after it happens.
+/// Calls `on_change` with the path (relative to the cloud root) of every file or folder that
+/// changes in the cloud, and whether it is a file, a poll interval after it happens.
 pub fn watch_drive(remote: &str, on_change: impl Fn(String, bool) + Send + 'static) -> std::io::Result<DriveWatcher> {
     let mut cmd = crate::account::rclone();
     // Stop with Cirrus even when it is killed and never drops the watcher.
